@@ -11,14 +11,15 @@ const clearedError=()=>Object.assign(new Error('账号连接已变化，请重�
 
 /** A memory-only, shared view of verified cloud reads. Writes remain immediate;
  * only the redundant whole-account reconciliation waits for an idle moment. */
-export function createSyncCoordinator({loadSnapshot,idleMs=3000,intervalMs=60000,now=Date.now,setTimer=globalThis.setTimeout,clearTimer=globalThis.clearTimeout,isInteracting=()=>false,isVisible=()=>true}={}){
+export function createSyncCoordinator({loadSnapshot,incrementalSync=null,idleMs=3000,intervalMs=60000,now=Date.now,setTimer=globalThis.setTimeout,clearTimer=globalThis.clearTimeout,isInteracting=()=>false,isVisible=()=>true}={}){
   if(typeof loadSnapshot!=='function'||!Number.isFinite(idleMs)||idleMs<1||!Number.isFinite(intervalMs)||intervalMs<idleMs)throw new Error('便单空闲刷新配置无效');
-  let snapshot=null,disposed=false,epoch=0,writeRevision=0,cacheRevision=0,invalidation=0,lastSyncedAt=null,lastActivity=now();
+  if(incrementalSync&&['prepare','reset','getState','setEnabled'].some(key=>typeof incrementalSync[key]!=='function'))throw new Error('便单增量核对配置无效');
+  let snapshot=null,disposed=false,epoch=0,writeRevision=0,cacheRevision=0,invalidation=0,modeRevision=0,lastSyncedAt=null,lastFullSyncedAt=null,syncMode=null,lastActivity=now(),mustFull=true;
   let reading=null,writing=false,writeSettled=null,settleWrite=null,capture=null,status='cleared',lastError=null;
   let idleTimer=null,periodicTimer=null,wanted=false,active=false;
   const listeners=new Set();
   const currentSnapshot=()=>snapshot?clone(snapshot):null;
-  function state(){return{snapshot:currentSnapshot(),status,error:lastError,revision:cacheRevision,writing,syncing:status==='syncing'&&!!reading,needsRefresh:wanted,lastSyncedAt};}
+  function state(){return{snapshot:currentSnapshot(),status,error:lastError,revision:cacheRevision,writing,syncing:status==='syncing'&&!!reading,needsRefresh:wanted,lastSyncedAt,lastFullSyncedAt,syncMode,incrementalEnabled:incrementalSync?.getState().enabled??false};}
   function broadcast(){
     if(disposed)return;
     for(const listener of [...listeners]){try{listener(state());}catch{/* One closed view cannot interrupt a confirmed save. */}}
@@ -36,8 +37,8 @@ export function createSyncCoordinator({loadSnapshot,idleMs=3000,intervalMs=60000
     idleTimer=setTimer(async()=>{
       idleTimer=null;if(disposed||!wanted||!active)return;
       if(!isVisible()){scheduleIdle(intervalMs);return;}
-      if(writing||isInteracting()||now()-lastActivity<idleMs){scheduleIdle(Math.max(1000,idleMs));return;}
-      try{await load({force:true});}catch{/* Preserve the last verified snapshot and expose an error, never replay a write. */}
+      if(writing||reading||isInteracting()||now()-lastActivity<idleMs){scheduleIdle(Math.max(1000,idleMs));return;}
+      try{await load({force:true,background:true});}catch{/* Preserve the last verified snapshot and expose an error, never replay a write. */}
     },delay??quietDelay);
     idleTimer?.unref?.();
   }
@@ -45,22 +46,42 @@ export function createSyncCoordinator({loadSnapshot,idleMs=3000,intervalMs=60000
   function noteActivity(){if(disposed)return;lastActivity=now();if(wanted)scheduleIdle();}
   function reset(){
     if(disposed)return;
-    epoch++;writeRevision++;cacheRevision++;invalidation++;snapshot=null;lastSyncedAt=null;lastError=null;status='cleared';wanted=false;
+    epoch++;writeRevision++;cacheRevision++;invalidation++;snapshot=null;lastSyncedAt=null;lastFullSyncedAt=null;syncMode=null;lastError=null;status='cleared';wanted=false;mustFull=true;
+    incrementalSync?.reset();
     capture=null;cancelIdle();reading=null;broadcast();
   }
-  async function load({force=false}={}){
+  function configureIncremental(enabled){
+    if(typeof enabled!=='boolean')throw new Error('便单增量开关无效');
+    if(disposed)throw new Error('便单页面已关闭');
+    if(!incrementalSync){if(enabled)throw new Error('当前便单版本不支持增量核对');return false;}
+    if(!incrementalSync.setEnabled(enabled))return false;
+    modeRevision++;mustFull=true;requestRefresh();broadcast();return true;
+  }
+  async function load({force=false,background=false}={}){
     if(disposed)throw new Error('便单页面已关闭');
     activate();
     const requestedEpoch=epoch;
     if(writing){await writeSettled;if(disposed)throw new Error('便单页面已关闭');if(requestedEpoch!==epoch)throw clearedError();}
     if(snapshot&&!force)return currentSnapshot();
-    if(reading)return reading.promise.then(clone);
-    const token={epoch,writeRevision,invalidation,promise:null};
+    const forceFull=!background||mustFull||!snapshot;
+    if(reading){
+      const pending=reading;
+      if(pending.modeRevision!==modeRevision||forceFull&&!pending.forceFull){
+        try{await pending.promise;}catch(error){if(authorizationError(error))throw error;}
+        if(disposed)throw new Error('便单页面已关闭');
+        if(requestedEpoch!==epoch)throw clearedError();
+        return load({force:true,background});
+      }
+      return pending.promise.then(clone);
+    }
+    const token={epoch,writeRevision,invalidation,modeRevision,forceFull,promise:null};
     token.promise=Promise.resolve().then(async()=>{
       try{
-        const next=validateSnapshot(await loadSnapshot());
+        const staged=incrementalSync?await incrementalSync.prepare({forceFull}):null;
+        const next=validateSnapshot(staged?staged.snapshot:await loadSnapshot({forceFull,reason:background?'idle':'manual'}));
         if(disposed)throw new Error('便单页面已关闭');
         if(token.epoch!==epoch)throw clearedError();
+        if(token.modeRevision!==modeRevision)throw Object.assign(new Error('便单同步方式已变化，将重新全量核对'),{code:'SYNC_SUPERSEDED'});
         if(token.writeRevision!==writeRevision||writing){
           wanted=true;
           if(writing)await writeSettled;
@@ -68,16 +89,20 @@ export function createSyncCoordinator({loadSnapshot,idleMs=3000,intervalMs=60000
           if(snapshot)return currentSnapshot();
           throw new Error('便单已发生保存，请稍后重新读取');
         }
-        snapshot=next;cacheRevision++;lastSyncedAt=now();wanted=token.invalidation!==invalidation;status='ready';lastError=null;cancelIdle();broadcast();
+        if(staged&&!staged.commit())throw Object.assign(new Error('便单读取已失效，将重新核对'),{code:'SYNC_SUPERSEDED'});
+        snapshot=next;cacheRevision++;lastSyncedAt=now();syncMode=staged?.mode??'full';
+        if(syncMode==='full')lastFullSyncedAt=lastSyncedAt;
+        mustFull=false;wanted=token.invalidation!==invalidation;status='ready';lastError=null;cancelIdle();broadcast();
         return currentSnapshot();
       }catch(error){
-        if(!disposed&&token.epoch===epoch){
+        if(!disposed&&token.epoch===epoch&&token.modeRevision===modeRevision){
           if(authorizationError(error)){reset();lastError=clearedError();broadcast();}
+          else if(error?.code==='SYNC_SUPERSEDED'){mustFull=true;wanted=true;status=snapshot?'ready':'syncing';}
           else{status='error';lastError=error;wanted=true;broadcast();}
         }
         throw error;
       }finally{
-        if(reading===token){reading=null;if(wanted)scheduleIdle(status==='error'?intervalMs:undefined);}
+        if(reading===token){reading=null;if(token.modeRevision!==modeRevision){status=snapshot?'ready':'syncing';broadcast();}if(wanted)scheduleIdle(status==='error'?intervalMs:undefined);}
       }
     });
     reading=token;
@@ -129,7 +154,7 @@ export function createSyncCoordinator({loadSnapshot,idleMs=3000,intervalMs=60000
     if(!snapshot)await load();
     if(writing)throw new Error('另一便单页面正在保存，请稍后再操作');
     const batch={epoch,evidence:[]};
-    writing=true;writeRevision++;capture=batch;
+    writing=true;writeRevision++;mustFull=true;capture=batch;
     writeSettled=new Promise(resolve=>{settleWrite=resolve;});
     let failure;
     try{return await operation();}
@@ -137,7 +162,7 @@ export function createSyncCoordinator({loadSnapshot,idleMs=3000,intervalMs=60000
     finally{
       if(capture===batch)capture=null;
       if(!disposed&&batch.epoch===epoch){
-        mergeEvidence(batch);writeRevision++;
+        mergeEvidence(batch);writeRevision++;mustFull=true;
         if(authorizationError(failure)){reset();lastError=clearedError();}
         else{status=failure?'error':'ready';lastError=failure??null;wanted=true;}
       }
@@ -155,7 +180,7 @@ export function createSyncCoordinator({loadSnapshot,idleMs=3000,intervalMs=60000
   }
   function dispose(){
     if(disposed)return;disposed=true;epoch++;capture=null;cancelIdle();if(periodicTimer!==null)clearTimer(periodicTimer);
-    listeners.clear();snapshot=null;active=false;
+    incrementalSync?.reset();listeners.clear();snapshot=null;active=false;
   }
-  return{load,subscribe,getSnapshot:currentSnapshot,noteActivity,requestRefresh,performWrite,observeClient,reset,dispose,getState:state};
+  return{load,subscribe,getSnapshot:currentSnapshot,noteActivity,requestRefresh,performWrite,observeClient,configureIncremental,reset,dispose,getState:state};
 }

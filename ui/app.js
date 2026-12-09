@@ -35,7 +35,7 @@ export function mountBiandanApp(host, options = {}) {
   const win = doc.defaultView;
   const hadHostClass = host.classList.contains('bd-plugin-host');
   host.classList.add('bd-plugin-host');
-  host.innerHTML = `<div class="bd-app"><button class="bd-drawer-backdrop" data-action="close-drawer" aria-label="关闭导航" hidden></button><aside class="bd-nav" aria-label="便单导航"><button class="bd-drawer-close" data-action="close-drawer" aria-label="关闭导航">${icon('close')}</button><div class="bd-brand"><img src="${escape(brandIcon)}" alt="" width="36" height="36"><div><strong>便单伴侣</strong><small>思源 · 第三方客户端</small></div></div><nav></nav><div class="bd-nav__foot"><button data-action="connect">${icon('cloud')}连接便单</button><button data-action="settings">${icon('settings')}连接设置</button></div></aside><div class="bd-lists"><div class="bd-lists__title"><h2>待办单</h2><button class="bd-drawer-close" data-action="close-drawer" aria-label="关闭待办单">${icon('close')}</button><button data-action="new-list" title="新建待办单" aria-label="新建待办单">${icon('plus')}</button></div><div class="bd-lists__items"></div><div class="bd-source"><span class="bd-source__dot"></span><span data-sync-text>尚未连接云端</span></div></div><main class="bd-main"><header class="bd-top"><div><div class="bd-top__date"></div><h1>今日</h1></div><div class="bd-top__actions"><button class="bd-host-close" data-action="close-host" aria-label="返回思源" hidden>${icon('arrow')}</button><button class="bd-list-toggle" data-action="list-navigation" aria-label="选择待办单" aria-expanded="false">${icon('folder')}</button><button class="bd-nav-toggle" data-action="navigation" aria-label="展开导航" aria-expanded="false">${icon('list')}</button><button class="bd-series-recovery-button" data-action="inspect-series-migrations" aria-label="核查未完成的系列调整" title="核查未完成的系列调整">${icon('important')}</button><button data-action="refresh" aria-label="刷新便单" title="刷新便单">${icon('refresh')}</button></div></header><div class="bd-feedback" role="status" hidden></div><div class="bd-body"></div></main><button class="bd-fab" data-action="new-task" aria-label="新建待办" title="新建待办">${icon('plus')}</button><aside class="bd-editor" aria-label="待办编辑" tabindex="-1" hidden></aside></div>`;
+  host.innerHTML = `<div class="bd-app"><button class="bd-drawer-backdrop" data-action="close-drawer" aria-label="关闭导航" hidden></button><aside class="bd-nav" aria-label="便单导航"><button class="bd-drawer-close" data-action="close-drawer" aria-label="关闭导航">${icon('close')}</button><div class="bd-brand"><img src="${escape(brandIcon)}" alt="" width="36" height="36"><div><strong>便单伴侣</strong><small>思源 · 第三方客户端</small></div></div><nav></nav><div class="bd-nav__foot"><button data-action="connect">${icon('cloud')}连接便单</button><button data-action="settings">${icon('settings')}连接设置</button></div></aside><div class="bd-lists"><div class="bd-lists__title"><h2>待办单</h2><button class="bd-drawer-close" data-action="close-drawer" aria-label="关闭待办单">${icon('close')}</button><button data-action="new-list" title="新建待办单" aria-label="新建待办单">${icon('plus')}</button></div><div class="bd-lists__items"></div><div class="bd-source" data-sync-surface><span class="bd-source__dot" aria-hidden="true"></span><span class="bd-source__details"><span data-sync-text role="status" aria-live="polite" aria-atomic="true">尚未连接云端</span><time data-sync-time hidden></time></span></div></div><main class="bd-main"><header class="bd-top"><div><div class="bd-top__date"></div><h1>今日</h1></div><div class="bd-top__actions"><button class="bd-host-close" data-action="close-host" aria-label="返回思源" hidden>${icon('arrow')}</button><button class="bd-list-toggle" data-action="list-navigation" aria-label="选择待办单" aria-expanded="false">${icon('folder')}</button><button class="bd-nav-toggle" data-action="navigation" aria-label="展开导航" aria-expanded="false">${icon('list')}</button><button class="bd-series-recovery-button" data-action="inspect-series-migrations" aria-label="核查未完成的系列调整" title="核查未完成的系列调整">${icon('important')}</button><button data-action="refresh" aria-label="刷新便单" title="刷新便单">${icon('refresh')}</button></div></header><div class="bd-sync-inline" data-sync-surface><span class="bd-source__dot" aria-hidden="true"></span><span data-sync-text role="status" aria-live="polite" aria-atomic="true">尚未连接云端</span><time data-sync-time hidden></time></div><div class="bd-feedback" role="status" hidden></div><div class="bd-body"></div></main><button class="bd-fab" data-action="new-task" aria-label="新建待办" title="新建待办">${icon('plus')}</button><aside class="bd-editor" aria-label="待办编辑" tabindex="-1" hidden></aside></div>`;
   const root = host.querySelector('.bd-app');
   const body = root.querySelector('.bd-body');
   const listHost = root.querySelector('.bd-lists__items');
@@ -44,6 +44,7 @@ export function mountBiandanApp(host, options = {}) {
   const adaptive=mountAdaptiveShell(root,host,{...options,onModeChange:()=>{if(ready)render();}});
   const authorization=mountAuthorizationPrompt(root,{...options,onConnected:()=>refresh(),onError:()=>notify('授权尚未完成，请重新打开授权页后重试。',true)});
   let snapshot = emptySnapshot(), ready = false, disposed = false, loading = false, stale = false, syncing=false,viewUpdatePending=false;
+  let syncMode=null,lastSyncedAt=null,lastFullSyncedAt=null,syncStatus='cleared';
   let generation = 0, view = 'day', listFilter = 'all', selectedDate = today(), month = today().slice(0,7);
   let writeBusy = false, editorOpen = false, feedbackMessage = '', statusFilter='pending';
   let editorTarget=null,deletePreview=null,editorGeneration=0,draggingId='',focusBeforeEditor=null,editorDirty=false;
@@ -165,6 +166,7 @@ export function mountBiandanApp(host, options = {}) {
     return error?.code==='AUTH_REQUIRED'||error?.code==='reauthorization_required';
   }
   function clearAccount() {
+    syncMode=null;lastSyncedAt=null;lastFullSyncedAt=null;syncStatus='cleared';
     ++focusConnectionEpoch;
     batchAbort?.abort();batchAbort=null;batchState=null;batchMode=false;batchSelection.clear();
     ++seriesMarkerGeneration;affectedSeriesTask=null;seriesMarkerKnown=typeof options.onSeriesAffectedTask!=='function';
@@ -189,9 +191,28 @@ export function mountBiandanApp(host, options = {}) {
     root.querySelectorAll('[draggable]').forEach(card=>card.setAttribute('draggable',String(ready&&!writeBusy&&!viewUpdatePending&&!seriesPreview&&!adaptive.touchOnly())));
     root.querySelector('[data-action="refresh"]').disabled = loading || syncing || writeBusy||Boolean(seriesPreview);
     root.querySelectorAll('[data-action="connect"]').forEach(button=>button.disabled=loading||writeBusy||Boolean(seriesPreview));
-    root.querySelector('[data-sync-text]').textContent = loading||syncing ? ready?'正在同步 · 保留当前内容':'正在读取便单…' : ready ? stale?'刷新失败 · 显示上次读取':'便单云端 · 已读取' : '尚未连接云端';
-    root.querySelector('.bd-source').dataset.ready = String(ready);
-    root.querySelector('.bd-source').dataset.stale = String(stale);
+    renderSyncStatus();
+  }
+  function renderSyncStatus() {
+    const busy=loading||syncing,failed=!busy&&(stale||syncStatus==='error');
+    const text=busy?ready?'正在同步 · 保留当前内容':'正在读取便单…':failed?ready?'同步失败 · 保留当前内容':'同步失败 · 请重新连接':ready?syncMode==='full'?'云端全量 · 已核对':syncMode==='incremental'?'后台增量 · 跨端请刷新':'便单云端 · 已读取':'尚未连接云端';
+    const checked=lastSyncedAt===null?null:new Date(lastSyncedAt),full=lastFullSyncedAt===null?null:new Date(lastFullSyncedAt);
+    const pad=value=>String(value).padStart(2,'0');
+    const short=checked?`${dateText(checked)===today()?'':`${pad(checked.getMonth()+1)}-${pad(checked.getDate())} `}${pad(checked.getHours())}:${pad(checked.getMinutes())}`:'';
+    const detail=[text,checked?`最近核对：${dateText(checked)} ${pad(checked.getHours())}:${pad(checked.getMinutes())}`:'',full?`最近全量核对：${dateText(full)} ${pad(full.getHours())}:${pad(full.getMinutes())}`:'',syncMode==='incremental'?'增量结果不保证其他设备变更即时可见；点击刷新进行全量核对。':'点击刷新进行全量核对。'].filter(Boolean).join('\n');
+    for(const surface of root.querySelectorAll('[data-sync-surface]')){
+      surface.dataset.ready=String(ready);surface.dataset.stale=String(failed);surface.dataset.mode=syncMode||'';surface.title=detail;
+      const label=surface.querySelector('[data-sync-text]');if(label.textContent!==text)label.textContent=text;
+      const time=surface.querySelector('[data-sync-time]');time.hidden=!checked;time.textContent=checked?`最近核对 ${short}`:'';
+      if(checked)time.setAttribute('datetime',checked.toISOString());else time.removeAttribute('datetime');
+    }
+  }
+  function receiveSyncMetadata(event) {
+    if(['ready','syncing','error','cleared'].includes(event.status))syncStatus=event.status;
+    if(event.syncMode===null||['full','incremental'].includes(event.syncMode))syncMode=event.syncMode;
+    const timestamp=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0&&Number.isFinite(new Date(value).getTime())?value:null;
+    if(Object.hasOwn(event,'lastSyncedAt'))lastSyncedAt=timestamp(event.lastSyncedAt);
+    if(Object.hasOwn(event,'lastFullSyncedAt'))lastFullSyncedAt=timestamp(event.lastFullSyncedAt);
   }
   function renderNavigation() {
     reconcileHTML(root.querySelector('nav'),navigation.map(([key,label,glyph]) => `<button data-view="${key}" aria-current="${view===key?'page':'false'}">${icon(glyph)}<span>${label}</span>${view===key?'<span class="bd-nav__mark"></span>':''}</button>`).join(''));
@@ -292,11 +313,12 @@ export function mountBiandanApp(host, options = {}) {
     if(disposed)return false;
     if(!validSnapshot(result))throw new Error('云端返回不完整，请重新连接后刷新。');
     if(typeof options.onSeriesAffectedTask==='function'){seriesMarkerKnown=false;void refreshSeriesMarker();}
-    snapshot=result;ready=true;stale=false;viewUpdatePending=false;
+    snapshot=result;ready=true;stale=false;viewUpdatePending=false;if(!syncing)syncStatus='ready';
     if(clearFeedback)notify('');render();scheduleFocusSave();return true;
   }
   function receiveSnapshot(event) {
     if(disposed||!event||typeof event!=='object')return;
+    receiveSyncMetadata(event);
     syncing=event.status==='syncing';
     if(event.status==='cleared'){
       clearAccount();notify(event.error?.message||'账号连接已清除，请重新连接。',Boolean(event.error));render();return;
@@ -322,7 +344,7 @@ export function mountBiandanApp(host, options = {}) {
       return applySnapshot(result,{clearFeedback:true});
     } catch(error) {
       if(disposed||request!==generation)return false;
-      if(authenticationRequired(error))clearAccount();else stale=ready;
+      if(authenticationRequired(error))clearAccount();else{stale=ready;syncStatus='error';}
       notify(error?.message||'暂时无法读取便单，请稍后刷新。',true);render();
       return false;
     } finally {if(!disposed&&request===generation){loading=false;controls();}}

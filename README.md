@@ -3,8 +3,7 @@
 English | [简体中文](README.zh-CN.md)
 
 Manage your authorized Biandan cloud tasks in SiYuan.
-Version **0.5.0-rc.1** aligns with the official Biandan MCP **0.4.6** contract,
-adding batched and scoped task deletion plus Biandan 7.1.1 native note styles.
+Version **0.6.0-rc.1** aligns with official Biandan MCP **0.5.1**, adding reliable full refresh and optional background incremental synchronization.
 Android, iOS and HarmonyOS SiYuan remain mobile candidates pending real-device acceptance.
 The previous stable release is 0.3.3; this version retains its candidate status.
 No separate MCP server is required. This is an independent third-party client,
@@ -28,6 +27,7 @@ not an official Biandan or Huawei product, and not a native HarmonyOS applicatio
 - Choose files, paste/drop images, preview and save to the SiYuan workspace.
 - Focus timer with automatic saving at countdown completion, manual saving of paused sessions, and habit occurrence statistics.
 - Immediate verified writes, shared page updates, and merged idle cloud reads.
+- Full refresh by default. Optional experimental background change synchronization with periodic full reconciliation; manual refresh always checks cloud lists.
 
 ## Install and connect
 
@@ -166,3 +166,9 @@ The native client and MCP server implementation are not distributed.
 ## Automatic focus saving
 
 Countdown completion queues one verified save, including while viewing another page in the plugin. It waits for other writes; a failed or uncertain result remains visible for manual inspection rather than repeated automatic requests. Manual retry uses the same frozen record. Paused sessions can still be saved manually. Timing requires the current plugin page to remain running; closing it, exiting SiYuan or mobile OS suspension does not guarantee background timing or saving.
+
+## Synchronization in this version
+
+This version follows official MCP 0.5.1 rather than enabling the experimental 0.5.0 cache by default. Four read-only contracts cover start cursors, paginated records, change pages and individual record lookup. Settings offers an explicitly enabled experimental background mode; every 15 minutes it checks full lists again. Empty changes do not prove that another device has no new records. Use the refresh icon for an immediate full check.
+
+Snapshots and cursors live only in memory, are cleared on account change, and are accepted together after complete reads. Deleted, repeated or incomplete events require current-record verification; only a confirmed 404 removes a record. An invalid cursor or unavailable change stream falls back to full reading. Failed refreshes preserve the last confirmed view and edits; uncertain writes are never replayed.

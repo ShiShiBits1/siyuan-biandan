@@ -2,12 +2,22 @@ const BASE = 'https://driveapis.cloud.huawei.com.cn/sync/v1/rongqi';
 const KINDS = new Set(['Task', 'showTask', 'favorites', 'tomato']);
 const RECORD_FIELDS = 'kind,id,attributes,createdTime,editedTime,version';
 const LIST_FIELDS = `nextCursor,records(${RECORD_FIELDS})`;
+const CHANGE_FIELDS = `newStartCursor,nextCursor,changes(id,time,changeType,deleted,record(${RECORD_FIELDS}))`;
 
 export class BiandanCloudError extends Error {
   constructor(message, status = 0) { super(message); this.name = 'BiandanCloudError'; this.status = status; }
 }
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const hasFailure = value => Array.isArray(value) ? value.length > 0 : object(value) ? Object.keys(value).length > 0 : Boolean(value);
+const snapshotRequired=(message,status=0)=>Object.assign(new BiandanCloudError(message,status),{code:'sync_snapshot_required'});
+function checkedCursor(value,label='便单游标') {
+  if (typeof value!=='string' || !value.length || !value.trim()) throw new BiandanCloudError(label+'无效');
+  return value;
+}
+function checkedIdentifier(value) {
+  if (!(typeof value==='string'||typeof value==='number'&&Number.isSafeInteger(value)) || !String(value).trim() || ['.','..'].includes(String(value))) throw snapshotRequired('变更记录身份无效，需要全量核对');
+  return String(value);
+}
 const INTEGER_COLUMNS = new Set(['id1','id2','id3','time','isCollectible','isImportant','isUrgency','isLoop','haveNoTime','unitTimeNumber','loopSet','loopBaseNumber','loopUnit','duration','isRemind','isFinish','completedCount','favoritesColor','goodCount','badCount']);
 function sameAttribute(key,actual,expected) {
   // The native sync service may represent INTEGER columns as decimal strings.
@@ -91,19 +101,63 @@ export function createBiandanClient({fetcher = globalThis.fetch, getAccessToken,
     if (record.id !== id || !object(record.attributes) || record.version === undefined || record.version === null) throw new BiandanCloudError('云记录身份、属性或版本无法确认');
     return record;
   }
+  async function listPage(kind,{cursor,pageSize = 100} = {}) {
+    if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) throw new BiandanCloudError('单页数量应为 1–100');
+    pathFor(kind);
+    if (cursor!==undefined && cursor!==null && cursor!=='') checkedCursor(cursor);
+    const data=await request('GET',pathFor(kind),{fields:LIST_FIELDS,pageSize,cursor});
+    const rows=data.records??data.recordList;
+    if (!Array.isArray(rows)) throw new BiandanCloudError('便单列表响应无效，未显示不完整结果');
+    const records=[],seen=new Set();
+    for (const row of rows) {
+      let record=normalizeRecord(row);
+      if (!record.id || seen.has(record.id)) throw new BiandanCloudError('便单返回重复或无效记录，结果不完整');
+      if (!object(record.attributes) || record.version===undefined || record.version===null) record=await get(kind,record.id);
+      seen.add(record.id);records.push(record);
+    }
+    const next=data.nextCursor;
+    if (next!==undefined && next!==null && next!=='' && (typeof next!=='string'||!next.trim()||next===cursor)) throw new BiandanCloudError('便单分页游标重复或无效，结果不完整');
+    return {records,nextCursor:next||null};
+  }
+  async function syncStartCursor() {
+    const data=await request('GET','/getStartCursor');
+    try{return {startCursor:checkedCursor(data.startCursor,'便单增量起点')}}catch{throw snapshotRequired('便单未返回有效增量起点，需要全量核对');}
+  }
+  async function syncChanges(cursor) {
+    checkedCursor(cursor,'便单变更游标');
+    let data;
+    try{data=await request('GET','/changes',{cursor,fields:CHANGE_FIELDS});}
+    catch(error){if([400,410,422].includes(error.status))throw snapshotRequired('便单变更游标已失效，需要全量核对',error.status);throw error;}
+    try{
+      const next=data.nextCursor,checkpoint=data.newStartCursor;
+      if(!Array.isArray(data.changes)||[next,checkpoint].some(value=>value!==undefined&&value!==null&&typeof value!=='string')||next===cursor)throw snapshotRequired('便单变更分页无效，需要全量核对');
+      const changes=[];
+      for(const event of data.changes){
+        if(!object(event)||typeof event.changeType!=='string'||!event.changeType)throw snapshotRequired('便单变更缺少数据表，需要全量核对');
+        const kind=event.changeType,raw=event.record,nested=object(raw)?raw.kind:undefined;
+        if(nested!==undefined&&nested!==null&&nested!==kind&&(KINDS.has(kind)||KINDS.has(nested)))throw snapshotRequired('便单变更数据表冲突，需要全量核对');
+        if(!KINDS.has(kind))continue;
+        const id=checkedIdentifier(event.recordID??event.id);
+        if(event.recordID!==undefined&&event.id!==undefined&&checkedIdentifier(event.recordID)!==checkedIdentifier(event.id))throw snapshotRequired('便单变更记录身份冲突，需要全量核对');
+        if(typeof event.deleted!=='boolean')throw snapshotRequired('便单变更删除标志无效，需要全量核对');
+        const record=object(raw)?normalizeRecord(raw):null;
+        if(record?.id!==undefined&&record.id!==id)throw snapshotRequired('便单变更详情身份冲突，需要全量核对');
+        changes.push({kind,id,deleted:event.deleted,record});
+      }
+      if(!next&&!checkpoint)throw snapshotRequired('便单变更末页缺少提交游标，需要全量核对');
+      if(next)checkedCursor(next);if(checkpoint)checkedCursor(checkpoint);
+      return {changes,nextCursor:next||null,newStartCursor:checkpoint||null};
+    }catch(error){if(error.code==='sync_snapshot_required')throw error;throw snapshotRequired('便单变更内容无法完整解析，需要全量核对');}
+  }
   async function list(kind,{pageSize = 100} = {}) {
     if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) throw new BiandanCloudError('单页数量应为 1–100');
     pathFor(kind);
     const records = [],seen = new Set(),cursors = new Set();
     let cursor;
     for (let page = 0; page < 10000; page++) {
-      const data = await request('GET',pathFor(kind),{fields:LIST_FIELDS,pageSize,cursor});
-      const rows = data?.records ?? data?.recordList;
-      if (!Array.isArray(rows)) throw new BiandanCloudError('便单列表响应无效，未显示不完整结果');
-      for (const row of rows) {
-        let record = normalizeRecord(row);
+      const data = await listPage(kind,{pageSize,cursor});
+      for (const record of data.records) {
         if (!record.id || seen.has(record.id)) throw new BiandanCloudError('便单返回重复或无效记录，结果不完整');
-        if (!object(record.attributes) || record.version === undefined || record.version === null) record = await get(kind,record.id);
         seen.add(record.id); records.push(record);
       }
       const next = data.nextCursor;
@@ -154,7 +208,7 @@ export function createBiandanClient({fetcher = globalThis.fetch, getAccessToken,
       throw Object.assign(new BiandanCloudError('删除结果尚未核对，请刷新检查；未重复发送删除请求'),{recordId:id,commitState:'unknown',...(writeError ? {cause:writeError} : {})});
     }
   }
-  return {get,list,create,update,remove,loadPendingWrites,savePendingWrites,checkConnection:() => request('GET','/about'),async snapshot() {
+  return {get,list,listPage,syncStartCursor,syncChanges,create,update,remove,loadPendingWrites,savePendingWrites,checkConnection:() => request('GET','/about'),async snapshot() {
     const [tasks,occurrences,lists,focus] = await Promise.all(['Task','showTask','favorites','tomato'].map(kind => list(kind)));
     return {tasks,occurrences,lists,focus};
   }};

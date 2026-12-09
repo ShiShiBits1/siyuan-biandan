@@ -1,5 +1,5 @@
 const PLUGIN_NAME = 'siyuan-biandan';
-const STATE_FILES = new Set(['cloud-auth.json', 'pending-writes.json', 'simple-pending.json', 'attachment-settings.json', 'attachment-index.json', 'series-subplans.json']);
+const STATE_FILES = new Set(['cloud-auth.json', 'pending-writes.json', 'simple-pending.json', 'attachment-settings.json', 'attachment-index.json', 'series-subplans.json', 'sync-settings.json']);
 
 function sameJSON(left, right) {
   if (left === right) return true;

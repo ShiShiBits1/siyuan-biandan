@@ -12,6 +12,7 @@ import {createPluginStateReader} from './plugin-state.js';
 import {updateTask,previewTaskDeletion,deleteTask,updateList,previewListDeletion,deleteList} from './operations.js';
 import {previewBatchTaskDeletion,deleteTaskBatch} from './batch-delete.js';
 import {createSyncCoordinator} from './sync-coordinator.js';
+import {createIncrementalSync} from './incremental-sync.js';
 import {createSiyuanAttachmentStore} from './attachments.js';
 import {createSeriesSubplanEditor} from './series-subplans.js';
 import {mountBiandanApp} from '../ui/app.js';
@@ -21,6 +22,7 @@ const ICON=`<symbol id="iconBiandanCompanion" viewBox="0 0 24 24"><image href="$
 export default class BiandanCompanion extends Plugin{
   async onload(){
     this.dead=false;this.controllers=new Map();this.attachmentSettings={notebookId:''};
+    this.syncSettings={version:1,incremental:false};this.syncSettingsError=null;
     this.isMobile=['mobile','browser-mobile'].includes(getFrontend());this.platform=getBackend();
     const nodeRequire=this.isMobile?undefined:globalThis.require||globalThis.window?.require;
     const fetcher=this.isMobile?createSiyuanProxyFetch():createDesktopFetch(nodeRequire);
@@ -35,7 +37,14 @@ export default class BiandanCompanion extends Plugin{
     const openExternal=url=>{if(this.isMobile)return platformUtils.openByMobile(url);if(!nodeRequire)throw new Error('请在思源客户端连接便单');return nodeRequire('electron').shell.openExternal(url);};
     this.auth=this.isMobile?createMobileBiandanAuth({fetcher,store:createMobileCredentialStore(),openExternal}):createBiandanAuth({fetcher,nodeRequire,openExternal,loadState:()=>state.load('cloud-auth.json'),saveState:value=>saveState('cloud-auth.json',value)});
     const rawClient=createBiandanClient({fetcher,getAccessToken:options=>this.auth.getAccessToken(options),loadPendingWrites:()=>state.load('pending-writes.json'),savePendingWrites:value=>saveState('pending-writes.json',value)});
-    this.sync=createSyncCoordinator({loadSnapshot:()=>rawClient.snapshot(),isInteracting:()=>[...this.controllers.values()].some(controller=>controller.isInteracting?.()),isVisible:()=>document.visibilityState!=='hidden'&&[...this.controllers.keys()].some(model=>model.element.isConnected&&model.element.getClientRects().length>0)});
+    this.incrementalSync=createIncrementalSync({client:rawClient,enabled:false,fullCheckIntervalMs:15*60*1000});
+    this.sync=createSyncCoordinator({loadSnapshot:()=>rawClient.snapshot(),incrementalSync:this.incrementalSync,isInteracting:()=>[...this.controllers.values()].some(controller=>controller.isInteracting?.()),isVisible:()=>document.visibilityState!=='hidden'&&[...this.controllers.keys()].some(model=>model.element.isConnected&&model.element.getClientRects().length>0)});
+    let syncSettingsTimeout;
+    this.syncSettingsReady=Promise.race([state.load('sync-settings.json'),new Promise((_,reject)=>{syncSettingsTimeout=setTimeout(()=>reject(new Error('同步偏好读取超时，继续使用全量核对')),10000);})]).then(value=>{
+      if(this.dead)return;
+      if(value!==null){if(!value||typeof value!=='object'||Array.isArray(value)||value.version!==1||typeof value.incremental!=='boolean')throw new Error('同步偏好格式无法确认，已保留原文件并使用全量核对');this.syncSettings=structuredClone(value);}
+      this.incrementalSync.setEnabled(this.syncSettings.incremental);
+    }).catch(error=>{this.syncSettingsError=error.message||'同步偏好暂不可用，继续使用全量核对';}).finally(()=>clearTimeout(syncSettingsTimeout));
     this.client=this.sync.observeClient(rawClient);
     this.seriesSubplans=createSeriesSubplanEditor({client:this.client,loadPending:()=>state.load('series-subplans.json'),savePending:value=>saveState('series-subplans.json',value)});
     this.onVisibilityChange=()=>{if(document.visibilityState!=='hidden')this.sync.noteActivity();};
@@ -50,6 +59,24 @@ export default class BiandanCompanion extends Plugin{
     this.addCommand({langKey:'openBiandan',langText:'打开便单伴侣',hotkey:'',callback:()=>this.open()});
     this.setting=new Setting({width:'min(600px,90vw)'});
     this.setting.addItem({title:'便单云端连接',description:this.isMobile?'第三方客户端移动候选版。在系统浏览器授权后，将最终本机回调地址粘回插件。授权加密保存在当前设备的 WebView 中，不与桌面共享；清除应用数据后需要重新连接。':'第三方客户端。授权在华为页面完成，刷新凭据经系统加密后保存在当前设备。无需另启MCP服务。',createActionElement:()=>{const button=document.createElement('button');button.className='b3-button';button.textContent='打开便单伴侣';button.onclick=()=>this.open();return button;}});
+    this.setting.addItem({title:'实验性后台增量同步',description:'默认关闭。开启后仅在空闲时读取云端变更，每15分钟全量核对。变更流可能暂时看不到其他设备的新记录；手动刷新始终读取全量。失败保留已确认内容，不延迟任务写入。',createActionElement:()=>{
+      const container=document.createElement('div'),label=document.createElement('label'),checkbox=document.createElement('input'),message=document.createElement('small');
+      checkbox.type='checkbox';checkbox.disabled=true;checkbox.setAttribute('aria-label','实验性后台增量同步');label.append(checkbox,document.createTextNode(' 空闲时使用增量同步'));message.setAttribute('role','status');message.style.display='block';message.style.marginTop='6px';message.textContent='正在读取同步偏好…';container.append(label,message);
+      void this.syncSettingsReady.then(()=>{if(this.dead)return;checkbox.checked=this.syncSettings.incremental;checkbox.disabled=Boolean(this.syncSettingsError);message.textContent=this.syncSettingsError||'当前设置已读取，主动刷新始终全量核对。';});
+      checkbox.onchange=async()=>{
+        const requested=checkbox.checked;checkbox.disabled=true;
+        try{
+          if(this.dead)throw new Error('插件已关闭');if(window.siyuan?.config?.readonly)throw new Error('当前工作区为只读');if(this.sync.getState().writing)throw new Error('请等待当前保存结束后再更换同步方式');
+          const stored=await state.load('sync-settings.json');
+          if(stored!==null&&(!stored||typeof stored!=='object'||Array.isArray(stored)||stored.version!==1||typeof stored.incremental!=='boolean'))throw new Error('同步偏好已变化或损坏，原文件保留，请重新打开设置核查');
+          const next={...(stored||{version:1,incremental:false}),version:1,incremental:requested};
+          await saveState('sync-settings.json',next);if(this.dead)return;
+          this.syncSettings=next;this.sync.configureIncremental(next.incremental);message.textContent=next.incremental?'后台增量已开启；手动刷新和定期核对仍读取全量。':'已恢复默认全量核对，已有任务和草稿保留。';
+        }catch(error){checkbox.checked=this.syncSettings.incremental;message.textContent=error.message||'同步设置未获确认，请重新打开设置核查。';}
+        finally{if(!this.dead)checkbox.disabled=Boolean(this.syncSettingsError);}
+      };
+      return container;
+    }});
     this.setting.addItem({title:'附件保存笔记本',description:'文件保存在思源资源库，首次上传时在所选笔记本生成附件索引，避免被清理未引用资源。随思源工作区同步；便单其他客户端不能保证打开。',createActionElement:()=>{
       const container=document.createElement('div'),select=document.createElement('select'),message=document.createElement('small');
       select.className='b3-select';select.setAttribute('aria-label','附件保存笔记本');select.disabled=true;message.setAttribute('role','status');message.style.display='block';message.style.marginTop='6px';message.textContent='正在读取笔记本…';container.append(select,message);
@@ -90,7 +117,7 @@ export default class BiandanCompanion extends Plugin{
     try{markdownEngine=window.Lute?.New?.();markdownEngine?.SetSanitize?.(true);markdownEngine?.SetHeadingID?.(false);}catch{/* The UI has a safe Markdown fallback. */}
     const controller=mountBiandanApp(model.element,{
       mobile:this.isMobile,platform:this.platform,onClose:this.isMobile?()=>this.mobilePage?.close():undefined,
-      load:options=>this.sync.load(options),
+      load:async options=>{await this.syncSettingsReady;if(this.dead)throw new Error('插件已关闭');return this.sync.load(options);},
       connect:()=>{if(this.connectionPromise)return this.connectionPromise;assertWrite();this.sync.reset();const connection=this.auth.connect().finally(()=>{if(this.connectionPromise===connection)this.connectionPromise=null;});this.connectionPromise=connection;return connection;},
       authorizationStatus:this.isMobile?()=>this.auth.status():undefined,
       completeAuthorization:this.isMobile?async url=>{assertWrite();const result=await this.auth.completeAuthorization(url);this.sync.reset();return result;}:undefined,
